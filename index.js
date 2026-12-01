@@ -2,19 +2,22 @@
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
-const nodemailer = require('nodemailer');
 
 const app = express();
 app.use(express.json());
 
 const SHEET_CSV_URL = (process.env.SHEET_CSV_URL || '').trim();
 const LOCAL_CSV_PATH = path.join(__dirname, 'partners.csv');
-const FROM_EMAIL = (process.env.FROM_EMAIL || 'Orders@watchovers.com').trim();
+const TENANT_ID = (process.env.TENANT_ID || '').trim();
+const CLIENT_ID = (process.env.CLIENT_ID || '').trim();
+const CLIENT_SECRET = (process.env.CLIENT_SECRET || '').trim();
+const SENDER_EMAIL = (process.env.SENDER_EMAIL || process.env.FROM_EMAIL || 'support@watchovers.com').trim();
 const TEST_MODE = String(process.env.TEST_MODE || 'true').toLowerCase() === 'true';
 const TEST_EMAIL = (process.env.TEST_EMAIL || 'jhanzla321@gmail.com').trim();
 const CACHE_TTL_MS = 60 * 1000;
 
 let cache = { loadedAt: 0, map: new Map() };
+let tokenCache = { token: '', expiresAt: 0 };
 
 function parseCsvLine(line) {
   const result = [];
@@ -74,15 +77,76 @@ async function getDiscountMap() {
   return nextMap;
 }
 
-const transporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST,
-  port: Number(process.env.SMTP_PORT || 587),
-  secure: Number(process.env.SMTP_PORT) === 465,
-  auth: {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS,
-  },
-});
+async function getGraphAccessToken() {
+  const now = Date.now();
+  if (tokenCache.token && now < tokenCache.expiresAt - 60 * 1000) {
+    return tokenCache.token;
+  }
+
+  if (!TENANT_ID || !CLIENT_ID || !CLIENT_SECRET) {
+    throw new Error('Missing TENANT_ID, CLIENT_ID, or CLIENT_SECRET in environment.');
+  }
+
+  const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(TENANT_ID)}/oauth2/v2.0/token`;
+  const body = new URLSearchParams({
+    client_id: CLIENT_ID,
+    client_secret: CLIENT_SECRET,
+    scope: 'https://graph.microsoft.com/.default',
+    grant_type: 'client_credentials',
+  });
+
+  const res = await fetch(tokenUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Graph token error (${res.status}): ${errText}`);
+  }
+
+  const data = await res.json();
+  const expiresInSec = Number(data.expires_in || 3600);
+  tokenCache = {
+    token: data.access_token,
+    expiresAt: now + expiresInSec * 1000,
+  };
+  return tokenCache.token;
+}
+
+async function sendGraphMail({ sender = SENDER_EMAIL, to, subject, text }) {
+  const accessToken = await getGraphAccessToken();
+  const url = `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(sender)}/sendMail`;
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      message: {
+        subject,
+        body: {
+          contentType: 'Text',
+          content: text,
+        },
+        toRecipients: [
+          {
+            emailAddress: { address: to },
+          },
+        ],
+      },
+      saveToSentItems: true,
+    }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Graph sendMail error (${res.status}): ${errText}`);
+  }
+}
 
 function extractCodes(payload) {
   const codes = new Set();
@@ -119,8 +183,8 @@ app.post('/webhook/order', async (req, res) => {
       const recipient = TEST_MODE ? TEST_EMAIL : partnerEmail;
       if (!recipient) continue;
 
-      await transporter.sendMail({
-        from: `"WatchOvers Orders" <${FROM_EMAIL}>`,
+      await sendGraphMail({
+        sender: SENDER_EMAIL,
         to: recipient,
         subject: TEST_MODE
           ? `[TEST -> ${partnerEmail}] Partner Order Copy - Code: ${code}`
